@@ -123,10 +123,6 @@ npm run widget:right    # 吸附屏幕右上角
 npm run dev
 ```
 
-> **快捷双击启动**：
-> - Windows 可直接双击 `start-widget-top-center.vbs` / `start-widget-top-right.vbs`（无黑框启动）。
-> - macOS 运行 `chmod +x start-widget-top-*.command` 后即可双击启动。
-
 ---
 
 ## 🗂️ 项目结构
