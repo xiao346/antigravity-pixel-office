@@ -7,8 +7,10 @@ import { PixelOfficeRenderer } from './engine/renderer.mjs';
 const canvas = document.getElementById('officeCanvas');
 const stageWrap = document.getElementById('stageWrap');
 const viewModeEl = document.getElementById('viewMode');
-const sessionPickerEl = document.getElementById('sessionPicker');
 const topbarEl = document.querySelector('.topbar');
+const collapseBtn = document.getElementById('collapseBtn');
+const miniOrbEl = document.getElementById('miniOrb');
+const miniOrbDot = document.getElementById('miniOrbDot');
 const dragGripEl = document.getElementById('dragGrip');
 const popoutWidgetBtn = document.getElementById('popoutWidgetBtn');
 const snapTopBtn = document.getElementById('snapTopBtn');
@@ -62,6 +64,7 @@ let widgetNativeDragEnabled = isWidgetMode;
 if (isWidgetMode) {
   document.title = 'Pixel Office Mini';
   document.body.classList.add('widget-mode');
+  if (collapseBtn) collapseBtn.title = '缩小成公司图标';
   dragGripEl?.classList.remove('hidden');
   snapTopBtn?.classList.remove('hidden');
   snapRightBtn?.classList.remove('hidden');
@@ -75,6 +78,7 @@ if (isWidgetMode) {
       if (!caps || caps.nativeFrame) return;
       widgetNativeDragEnabled = false;
       document.body.classList.add('widget-fallback');
+      if (collapseBtn) collapseBtn.title = '实时连接状态';
       dragGripEl?.classList.add('hidden');
       snapTopBtn?.classList.add('hidden');
       snapRightBtn?.classList.add('hidden');
@@ -104,13 +108,12 @@ const uiState = {
   ],
   selectedConvId: (!isSidecarHost && params.get('conversationId')) || '',
   selectedActor: null,
+  collapsed: false,
   paused: false,
   pollTimer: 0,
   eventSource: null,
   lastRev: 0,
   lastPolledConv: '',
-  lastSessionsFetchAt: 0,
-  lastSessionsSig: '',
   resizeRaf: 0,
   refitTimer: 0,
 };
@@ -248,37 +251,13 @@ function updateHud(snap) {
   if (telemetryBarEl) {
     telemetryBarEl.title = `总消耗 ${formatTokens(totalTok)} tok（输入 ${formatTokens(inp)} / 输出 ${formatTokens(out)}）· 缓存命中 ${cachePct}%（已省 ${formatTokens(cache)} tok）`;
   }
-}
-
-async function fetchSessions(force = false) {
-  const now = Date.now();
-  if (!force && now - uiState.lastSessionsFetchAt < 3000) return;
-  uiState.lastSessionsFetchAt = now;
-  try {
-    const res = await sidecarFetch('/api/sessions', { method: 'GET' });
-    if (!res.ok) return;
-    const data = await res.json();
-    const list = data.sessions || [];
-    const sig = list.map((s) => `${s.id}:${s.hasSwarm ? 1 : 0}:${s.isOrchestrator ? 1 : 0}:${(s.title || '').slice(0, 20)}`).join('|');
-    // Skip DOM rebuild when list is unchanged or while the user has the native <select> popup open!
-    if (sig === uiState.lastSessionsSig && sessionPickerEl.options.length > 0) return;
-    if (!force && document.activeElement === sessionPickerEl) return;
-    uiState.lastSessionsSig = sig;
-    sessionPickerEl.textContent = '';
-    const autoOpt = document.createElement('option');
-    autoOpt.value = '';
-    autoOpt.textContent = isSidecarHost ? '📡 跟随当前会话' : '📡 自动跟踪最新';
-    sessionPickerEl.append(autoOpt);
-    for (const s of list) {
-      const opt = document.createElement('option');
-      opt.value = s.id;
-      const prefix = s.hasSwarm ? '🐝 ' : s.isOrchestrator ? '⚡ ' : '💬 ';
-      opt.textContent = `${prefix}${s.title.slice(0, 20)}`;
-      if (s.id === uiState.selectedConvId) opt.selected = true;
-      sessionPickerEl.append(opt);
-    }
-  } catch {
-    // standalone offline fallback
+  if (miniOrbDot) {
+    const actors = snap.actors || [];
+    const hasAlert = actors.some((a) => a.workState === 'error' || a.workState === 'asking_boss');
+    const hasWorking = actors.some((a) => a.workState === 'working');
+    miniOrbDot.classList.toggle('alert', hasAlert);
+    miniOrbDot.classList.toggle('working', !hasAlert && hasWorking);
+    miniOrbDot.classList.toggle('idle', !hasAlert && !hasWorking);
   }
 }
 
@@ -377,11 +356,21 @@ function connectTransport() {
 }
 
 function isStageHidden() {
+  if (uiState.collapsed) return true;
   return document.hidden || stageWrap.clientWidth < 10 || stageWrap.clientHeight < 10;
 }
 
 // Efficient background processing: pause Canvas & SSE/polling when hidden or collapsed to 0x0 (pre-warmed Sidecar iframe)!
+// When collapsed into the floating 58x58 company icon, stop the heavy Canvas loop (0% GPU/CPU) while keeping SSE alive for the live status dot!
 function setPaused(paused) {
+  if (uiState.collapsed) {
+    renderer.stop();
+    if (!uiState.eventSource && !uiState.pollTimer && !document.hidden) {
+      connectTransport();
+    }
+    uiState.paused = false;
+    return;
+  }
   if (uiState.paused === paused) return;
   uiState.paused = paused;
   if (paused) {
@@ -394,22 +383,54 @@ function setPaused(paused) {
   }
 }
 
-  function syncVisibilityAndSize() {
-    const hidden = isStageHidden();
-    if (!hidden && !uiState.resizeRaf) {
-      uiState.resizeRaf = requestAnimationFrame(() => {
-        uiState.resizeRaf = 0;
-        if (!isStageHidden()) {
-          renderer.resize();
-          renderer.needsImmediateRender = true;
-        }
-      });
+function setCollapsed(nextCollapsed) {
+  if (!isWidgetMode || !widgetNativeDragEnabled) return;
+  const target = Boolean(nextCollapsed);
+  if (uiState.collapsed === target) return;
+  uiState.collapsed = target;
+  document.body.classList.toggle('widget-collapsed', target);
+  miniOrbEl?.classList.toggle('hidden', !target);
+  if (target) {
+    renderer.stop();
+    if (uiState.refitTimer) {
+      clearTimeout(uiState.refitTimer);
+      uiState.refitTimer = 0;
     }
-    setPaused(hidden);
   }
+  fetch(`/api/widget/collapse?collapsed=${target ? '1' : '0'}`, { method: 'POST' })
+    .catch(() => {})
+    .finally(() => {
+      if (!target) {
+        uiState.paused = false;
+        syncVisibilityAndSize();
+        renderer.start();
+        renderer.resize();
+        renderer.needsImmediateRender = true;
+        scheduleWidgetRefit(150);
+      }
+    });
+}
+
+function syncVisibilityAndSize() {
+  if (uiState.collapsed) {
+    renderer.stop();
+    return;
+  }
+  const hidden = isStageHidden();
+  if (!hidden && !uiState.resizeRaf) {
+    uiState.resizeRaf = requestAnimationFrame(() => {
+      uiState.resizeRaf = 0;
+      if (!isStageHidden()) {
+        renderer.resize();
+        renderer.needsImmediateRender = true;
+      }
+    });
+  }
+  setPaused(hidden);
+}
 
 function scheduleWidgetRefit(delayMs = 100) {
-  if (!isWidgetMode || !widgetNativeDragEnabled) return;
+  if (!isWidgetMode || !widgetNativeDragEnabled || uiState.collapsed) return;
   if (uiState.refitTimer) clearTimeout(uiState.refitTimer);
   uiState.refitTimer = setTimeout(() => {
     uiState.refitTimer = 0;
@@ -435,11 +456,50 @@ if (typeof ResizeObserver !== 'undefined') {
 // Controls
 viewModeEl.addEventListener('change', () => {
   uiState.viewMode = viewModeEl.value;
-  const showSessions = uiState.viewMode !== 'live_multi';
-  sessionPickerEl.classList.toggle('hidden', !showSessions);
-  if (showSessions) fetchSessions(true);
   connectTransport();
 });
+
+collapseBtn?.addEventListener('click', (e) => {
+  if (!isWidgetMode || !widgetNativeDragEnabled) return;
+  e.stopPropagation();
+  setCollapsed(true);
+});
+
+if (miniOrbEl) {
+  let orbDown = false;
+  let orbDragged = false;
+  let orbStartX = 0;
+  let orbStartY = 0;
+  miniOrbEl.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    orbDown = true;
+    orbDragged = false;
+    orbStartX = e.screenX;
+    orbStartY = e.screenY;
+  });
+  miniOrbEl.addEventListener('pointermove', (e) => {
+    if (!orbDown || orbDragged) return;
+    if (Math.hypot(e.screenX - orbStartX, e.screenY - orbStartY) >= 5) {
+      orbDragged = true;
+      if (widgetNativeDragEnabled) {
+        fetch('/api/widget/drag', { method: 'POST' }).catch(() => {});
+      }
+    }
+  });
+  miniOrbEl.addEventListener('pointerup', (e) => {
+    if (!orbDown) return;
+    const wasDrag = orbDragged || Math.hypot(e.screenX - orbStartX, e.screenY - orbStartY) >= 5;
+    orbDown = false;
+    orbDragged = false;
+    if (!wasDrag) {
+      setCollapsed(false);
+    }
+  });
+  miniOrbEl.addEventListener('pointercancel', () => {
+    orbDown = false;
+    orbDragged = false;
+  });
+}
 
 popoutWidgetBtn?.addEventListener('click', () => {
   sidecarFetch('/api/widget/toggle', { method: 'POST', body: '{}' }).catch(() => {});
@@ -487,14 +547,6 @@ if (isWidgetMode) {
     fetch('/api/widget/resize', { method: 'POST' }).catch(() => {});
   });
 }
-
-topbarEl?.addEventListener('mouseenter', () => {
-  if (uiState.viewMode !== 'live_multi') fetchSessions(false);
-});
-sessionPickerEl.addEventListener('change', () => {
-  uiState.selectedConvId = sessionPickerEl.value;
-  connectTransport();
-});
 
 followBtn?.addEventListener('click', () => {
   uiState.followActive = !uiState.followActive;
@@ -571,10 +623,6 @@ window.addEventListener('unhandledrejection', (ev) => {
       renderer.start();
     } else {
       uiState.paused = true;
-    }
-    if (uiState.viewMode !== 'live_multi') {
-      sessionPickerEl.classList.remove('hidden');
-      fetchSessions(true);
     }
     if (!uiState.paused) {
       connectTransport();

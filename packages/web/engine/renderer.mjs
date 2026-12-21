@@ -761,6 +761,7 @@ export class PixelOfficeRenderer {
           pokeBubble: null,
           pokeTimer: 0,
           jumpTimer: 0,
+          handoffPauseTimer: 0,
           lastActivityLabel: actor.activity?.label || '',
           taskBubbleTimer: actor.workState === 'working' && actor.activity?.label ? 5.5 : 0,
           prevWorkState: actor.workState,
@@ -837,13 +838,25 @@ export class PixelOfficeRenderer {
       const toAv = ev.to === 'all' ? null : this.avatars.get(ev.to);
       if (fromAv && toAv) {
         this.social.triggerInteraction(ev, fromAv, toAv, this.particles);
+        if (ev.type === 'handoff') {
+          // Natural 2-beat relay handoff choreography:
+          // Sender briefly pauses & faces receiver while tossing the blueprint before strolling to lounge;
+          // Receiver gives a crisp nod/hop before smoothly jogging to their workstation!
+          fromAv.facing = deltaToDirRow(toAv.gx - fromAv.gx, toAv.gy - fromAv.gy, fromAv.facing);
+          fromAv.handoffPauseTimer = Math.max(fromAv.handoffPauseTimer || 0, 0.85);
+          toAv.facing = deltaToDirRow(fromAv.gx - toAv.gx, fromAv.gy - toAv.gy, toAv.facing);
+          toAv.handoffPauseTimer = Math.max(toAv.handoffPauseTimer || 0, 0.35);
+          toAv.jumpTimer = Math.max(toAv.jumpTimer || 0, 0.28);
+          toAv.alertTimer = Math.min(toAv.alertTimer || 0, 0.45);
+          toAv.sprinting = false;
+        }
         this.projectiles.push({
           fromX: fromAv.gx, fromY: fromAv.gy,
           toX: toAv.gx, toY: toAv.gy,
           icon: ev.icon || '✈️',
           label: ev.label || '',
           progress: 0,
-          duration: ev.type === 'handoff' ? 1.0 : 1.35,
+          duration: ev.type === 'handoff' ? 0.95 : 1.35,
         });
       }
     }
@@ -906,14 +919,15 @@ export class PixelOfficeRenderer {
       if (av.alertTimer > 0) av.alertTimer = Math.max(0, av.alertTimer - dt);
       if (av.pokeTimer > 0) av.pokeTimer = Math.max(0, av.pokeTimer - dt);
       if (av.jumpTimer > 0) av.jumpTimer = Math.max(0, av.jumpTimer - dt);
+      if (av.handoffPauseTimer > 0) av.handoffPauseTimer = Math.max(0, av.handoffPauseTimer - dt);
       if (av.taskBubbleTimer > 0) av.taskBubbleTimer = Math.max(0, av.taskBubbleTimer - dt);
 
-      if (av.path.length > 0) {
+      if (av.path.length > 0 && !(av.handoffPauseTimer > 0)) {
         const next = av.path[0];
         const dx = next.gx - av.gx;
         const dy = next.gy - av.gy;
         const dist = Math.hypot(dx, dy);
-        const speed = av.sprinting ? 5.8 : 2.35;
+        const speed = av.sprinting ? 5.8 : (av.actor?.workState === 'working' ? 3.9 : 2.35);
         av.facing = deltaToDirRow(dx, dy, av.facing);
         if (dist <= speed * dt) {
           av.gx = next.gx;
@@ -1224,7 +1238,7 @@ export class PixelOfficeRenderer {
 
   drawAvatar(ctx, av) {
     const p = gridToScreen(av.gx, av.gy);
-    const isMoving = av.path.length > 0;
+    const isMoving = av.path.length > 0 && !(av.handoffPauseTimer > 0);
     const seatedDesk = !av.isAmbientNpc && this.isSeatedAtDesk(av);
     const seatedLounge = !av.isAmbientNpc && this.isSeatedLounge(av);
     const isDesignerMusic = av.role === 'designer' && !isMoving && (av.actor?.workState === 'idle_roam' || av.actor?.workState === 'idle_short');
@@ -1310,7 +1324,7 @@ export class PixelOfficeRenderer {
     const nameplates = [];
     for (const av of all) {
       const p = gridToScreen(av.gx, av.gy);
-      const isMoving = av.path.length > 0;
+      const isMoving = av.path.length > 0 && !(av.handoffPauseTimer > 0);
       const isSelected = this.selectedId === av.id;
       const isDesignerMusic = av.role === 'designer' && !isMoving && (av.actor?.workState === 'idle_roam' || av.actor?.workState === 'idle_short');
       const dispAct = this.getDisplayActivity(av);

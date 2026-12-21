@@ -84,6 +84,7 @@ export class FloatingWidgetManager {
     this.width = width;
     this.height = height;
     this.pinned = pinned;
+    this.collapsed = false;
     this.onClose = onClose;
     this.getPreferredConv = getPreferredConv;
 
@@ -171,8 +172,15 @@ export class FloatingWidgetManager {
       if (p === '/api/widget/snap' && req.method === 'POST') {
         const pos = url.searchParams.get('pos') === 'top-center' ? 'top-center' : 'top-right';
         this.pos = pos;
+        this.collapsed = false;
         const ok = this.sendWidgetCommand(`snap:${pos}`);
         return sendJson(res, { ok, pos });
+      }
+      if (p === '/api/widget/collapse' && req.method === 'POST') {
+        const collapsed = url.searchParams.get('collapsed') === '1';
+        this.collapsed = collapsed;
+        const ok = this.sendWidgetCommand(`collapse:${collapsed ? '1' : '0'}`);
+        return sendJson(res, { ok, collapsed });
       }
       if (p === '/api/widget/pin' && req.method === 'POST') {
         this.pinned = url.searchParams.get('pinned') !== '0';
@@ -188,6 +196,7 @@ export class FloatingWidgetManager {
         return sendJson(res, { ok });
       }
       if (p === '/api/widget/refit' && req.method === 'POST') {
+        if (this.collapsed) return sendJson(res, { ok: true, collapsed: true });
         const vw = Math.round(Number(url.searchParams.get('vw') || 0));
         const vh = Math.round(Number(url.searchParams.get('vh') || 0));
         const cmd = (vw > 100 && vh > 80) ? `refit:${vw}:${vh}` : 'refit';
@@ -546,6 +555,7 @@ export class FloatingWidgetManager {
 
   closeWindow() {
     this._openGen++;
+    this.collapsed = false;
     this.macShell.stop();
     const realPid = this.realChildPid || this.bridge.realPid;
     this.realChildPid = 0;

@@ -274,8 +274,35 @@ public static class PixelOfficeNativeBridge {
     return new RECT { Left = side, Top = fallbackTop, Right = Math.Max(side + 120, winW - side), Bottom = Math.Max(fallbackTop + 80, winH - side) };
   }
 
+  private static bool _isCollapsed = false;
+  private static RECT _savedExpandedRect;
+  private static RECT _collapsedRect;
+  private static int _savedCropLeft = 0;
+  private static int _savedCropTop = 0;
+  private static int _collapsedDipSize = 58;
+
+  public static void ApplyCollapsedRegion(IntPtr hWnd) {
+    if (hWnd == IntPtr.Zero) return;
+    uint dpi = 96;
+    try { dpi = GetDpiForWindow(hWnd); } catch {}
+    if (dpi < 96) dpi = 96;
+    double scale = dpi / 96.0;
+    int miniPx = Math.Max(36, (int)Math.Round(_collapsedDipSize * scale));
+    int radius = (int)Math.Round(15 * scale);
+    int x1 = Math.Max(0, _savedCropLeft);
+    int y1 = Math.Max(0, _savedCropTop);
+    IntPtr rgn = CreateRoundRectRgn(x1, y1, x1 + miniPx + 1, y1 + miniPx + 1, radius, radius);
+    if (rgn != IntPtr.Zero) {
+      SetWindowRgn(hWnd, rgn, true);
+    }
+  }
+
   public static void ApplyExactContentRegion(IntPtr hWnd) {
     if (hWnd == IntPtr.Zero) return;
+    if (_isCollapsed) {
+      ApplyCollapsedRegion(hWnd);
+      return;
+    }
     uint dpi = 96;
     try { dpi = GetDpiForWindow(hWnd); } catch {}
     if (dpi < 96) dpi = 96;
@@ -333,9 +360,90 @@ public static class PixelOfficeNativeBridge {
     RECT r; return GetWindowRect(hWnd, out r) ? (r.Bottom - r.Top) : 0;
   }
 
+  public static bool SetCollapsed(IntPtr hWnd, bool collapsed, bool pinned, int iconDipSize) {
+    if (hWnd == IntPtr.Zero) return false;
+    Interlocked.Increment(ref _interactiveOpId);
+    EnableDpiAware();
+    uint dpi = 96;
+    try { dpi = GetDpiForWindow(hWnd); } catch {}
+    if (dpi < 96) dpi = 96;
+    double scale = dpi / 96.0;
+
+    RECT wa;
+    SystemParametersInfo(0x0030, 0, out wa, 0);
+    IntPtr insertAfter = pinned ? (IntPtr)(-1) : (IntPtr)(-2);
+    uint flags = 0x0040 | 0x0010 | 0x0020; // SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_FRAMECHANGED
+
+    if (collapsed) {
+      if (!_isCollapsed) {
+        RECT wr;
+        if (!GetWindowRect(hWnd, out wr)) return false;
+        RECT crop = GetContentCropRelative(hWnd);
+        _savedExpandedRect = wr;
+        _savedCropLeft = crop.Left;
+        _savedCropTop = crop.Top;
+        _collapsedDipSize = Math.Max(42, Math.Min(96, iconDipSize));
+
+        int curW = Math.Max(1, wr.Right - wr.Left);
+        int curH = Math.Max(1, wr.Bottom - wr.Top);
+        int visLeft = wr.Left + crop.Left;
+        int visTop = wr.Top + crop.Top;
+        int visRight = wr.Left + crop.Right;
+        int miniPx = (int)Math.Round(_collapsedDipSize * scale);
+        bool rightAnchored = (wa.Right - visRight) <= (int)Math.Round(120 * scale);
+        int targetVisX = rightAnchored ? (visRight - miniPx) : visLeft;
+        int targetVisY = visTop;
+        targetVisX = Math.Max(wa.Left, Math.Min(Math.Max(wa.Left, wa.Right - miniPx), targetVisX));
+        targetVisY = Math.Max(wa.Top, Math.Min(Math.Max(wa.Top, wa.Bottom - miniPx), targetVisY));
+
+        int winX = targetVisX - crop.Left;
+        int winY = targetVisY - crop.Top;
+        int chromeExtraW = Math.Max(0, crop.Left + Math.Max(0, curW - crop.Right));
+        int chromeExtraH = Math.Max(0, crop.Top + Math.Max(0, curH - crop.Bottom));
+        int outerW = miniPx + chromeExtraW;
+        int outerH = miniPx + chromeExtraH;
+
+        _isCollapsed = true;
+        SetWindowPos(hWnd, insertAfter, winX, winY, outerW, outerH, flags);
+        ShowWindow(hWnd, 4);
+        GetWindowRect(hWnd, out _collapsedRect);
+      }
+      ApplyCollapsedRegion(hWnd);
+      return true;
+    }
+
+    if (_isCollapsed) {
+      RECT curRect;
+      GetWindowRect(hWnd, out curRect);
+      int dx = curRect.Left - _collapsedRect.Left;
+      int dy = curRect.Top - _collapsedRect.Top;
+      int savedW = Math.Max(260, _savedExpandedRect.Right - _savedExpandedRect.Left);
+      int savedH = Math.Max(180, _savedExpandedRect.Bottom - _savedExpandedRect.Top);
+      int nx = _savedExpandedRect.Left + dx;
+      int ny = _savedExpandedRect.Top + dy;
+
+      int minX = wa.Left - _savedCropLeft;
+      int maxX = Math.Max(minX, wa.Right - savedW + _savedCropLeft);
+      int minY = wa.Top - _savedCropTop;
+      int maxY = Math.Max(minY, wa.Bottom - savedH + _savedCropTop);
+      nx = Math.Max(minX, Math.Min(maxX, nx));
+      ny = Math.Max(minY, Math.Min(maxY, ny));
+
+      _isCollapsed = false;
+      SetWindowPos(hWnd, insertAfter, nx, ny, savedW, savedH, flags);
+      ShowWindow(hWnd, 4);
+    }
+    ApplyExactContentRegion(hWnd);
+    return true;
+  }
+
   public static bool PositionAndPin(IntPtr hWnd, string pos, int dipW, int dipH, bool pinned, bool keepSize) {
     if (hWnd == IntPtr.Zero) return false;
     Interlocked.Increment(ref _interactiveOpId);
+    if (pos != "keep" && _isCollapsed) {
+      _isCollapsed = false;
+      keepSize = false;
+    }
     EnableDpiAware();
     uint dpi = 96;
     try { dpi = GetDpiForWindow(hWnd); } catch {}
@@ -572,6 +680,14 @@ while ($true) {
         [PixelOfficeNativeBridge]::UpdateViewportHint($hwnd, $vw, $vh)
       }
     }
+    [PixelOfficeNativeBridge]::ApplyExactContentRegion($hwnd)
+  } elseif ($cmd -eq "collapse:1") {
+    [PixelOfficeNativeBridge]::SetCollapsed($hwnd, $true, $isPinned, 58) | Out-Null
+    Start-Sleep -Milliseconds 50
+    [PixelOfficeNativeBridge]::ApplyCollapsedRegion($hwnd)
+  } elseif ($cmd -eq "collapse:0") {
+    [PixelOfficeNativeBridge]::SetCollapsed($hwnd, $false, $isPinned, 58) | Out-Null
+    Start-Sleep -Milliseconds 60
     [PixelOfficeNativeBridge]::ApplyExactContentRegion($hwnd)
   } elseif ($cmd -eq "snap:top-center") {
     [PixelOfficeNativeBridge]::PositionAndPin($hwnd, "top-center", $Width, $Height, $isPinned, $true) | Out-Null

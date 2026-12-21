@@ -54,6 +54,31 @@ html, body {
   min-width: 0;
 }
 
+.dot-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  cursor: default;
+  flex: none;
+  transition: background-color 0.16s ease, transform 0.16s ease;
+}
+
+body.widget-mode:not(.widget-fallback) .dot-btn {
+  cursor: pointer;
+}
+
+body.widget-mode:not(.widget-fallback) .dot-btn:hover {
+  background: rgba(34, 197, 94, 0.22);
+  transform: scale(1.18);
+}
+
 .dot {
   width: 8px;
   height: 8px;
@@ -598,12 +623,12 @@ body.widget-mode .btn-lbl {
 }
 
 body.widget-mode .ctrl-select {
-  flex: 1 1 68px;
-  min-width: 36px;
-  max-width: 96px;
+  flex: 0 1 104px;
+  min-width: 78px;
+  max-width: 112px;
   height: 22px;
   font-size: 10.5px;
-  padding: 0 3px;
+  padding: 0 4px;
 }
 
 body.widget-mode .ctrl-btn {
@@ -639,4 +664,83 @@ body.widget-mode.widget-fallback .shell {
 body.widget-mode.widget-fallback .topbar,
 body.widget-mode.widget-fallback .topbar:active {
   cursor: default;
+}
+
+/* Collapsed floating company icon mode (58x58 compact orb!) */
+@keyframes miniOrbPulse {
+  0%, 100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.65); }
+  50%      { transform: scale(1.14); box-shadow: 0 0 0 5px rgba(34, 197, 94, 0); }
+}
+
+.mini-orb {
+  position: fixed;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  width: 58px;
+  height: 58px;
+  padding: 0;
+  margin: 0;
+  border-radius: 15px;
+  border: 1.5px solid rgba(251, 191, 36, 0.56);
+  background: radial-gradient(circle at 30% 25%, #26314a 0%, #131826 100%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  user-select: none;
+  overflow: hidden;
+  z-index: 99;
+  transition: border-color 0.16s ease, filter 0.16s ease;
+}
+
+.mini-orb:hover {
+  border-color: #fbbf24;
+  filter: brightness(1.08);
+}
+
+.mini-orb-logo {
+  width: 42px;
+  height: 42px;
+  object-fit: contain;
+  border-radius: 9px;
+  pointer-events: none;
+  transition: transform 0.16s ease;
+}
+
+.mini-orb:hover .mini-orb-logo {
+  transform: scale(1.06);
+}
+
+.mini-orb-dot {
+  position: absolute;
+  inset-block-start: 5px;
+  inset-inline-end: 5px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1.5px solid #131826;
+  background: #f59e0b;
+  pointer-events: none;
+}
+
+.mini-orb-dot.working {
+  background: #22c55e;
+  animation: miniOrbPulse 1.8s ease-in-out infinite;
+}
+
+.mini-orb-dot.alert {
+  background: #ef4444;
+  box-shadow: 0 0 8px rgba(239, 68, 68, 0.85);
+}
+
+.mini-orb-dot.idle {
+  background: #f59e0b;
+}
+
+body.widget-collapsed .shell {
+  display: none !important;
+}
+
+body.widget-collapsed .mini-orb {
+  display: inline-flex !important;
 }

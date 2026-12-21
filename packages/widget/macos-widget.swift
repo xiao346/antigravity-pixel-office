@@ -20,6 +20,9 @@ final class WidgetAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDele
   var parentWatchSource: DispatchSourceProcess?
   var interactiveTimer: Timer?
   var isShuttingDown = false
+  var isCollapsed = false
+  var savedExpandedFrame: NSRect?
+  var collapsedOrigin: NSPoint?
 
   init(parentPid: Int32, widgetUrl: URL, pos: String, width: CGFloat, height: CGFloat, pinned: Bool) {
     self.parentPid = parentPid
@@ -188,20 +191,69 @@ final class WidgetAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDele
     }
   }
 
+  func setCollapsed(_ collapsed: Bool) {
+    stopInteractiveLoop()
+    guard let panel = self.panel else { return }
+    let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first
+    let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    if collapsed {
+      if !isCollapsed {
+        savedExpandedFrame = panel.frame
+        let f = panel.frame
+        let mini: CGFloat = 58
+        let rightAnchored = (vf.maxX - f.maxX) <= 120
+        var nx = rightAnchored ? (f.maxX - mini) : f.minX
+        var ny = f.maxY - mini
+        nx = max(vf.minX, min(vf.maxX - mini, nx))
+        ny = max(vf.minY, min(vf.maxY - mini, ny))
+        isCollapsed = true
+        panel.contentView?.layer?.cornerRadius = 15
+        let nextFrame = NSRect(x: round(nx), y: round(ny), width: mini, height: mini)
+        panel.setFrame(nextFrame, display: true, animate: false)
+        collapsedOrigin = nextFrame.origin
+      }
+      return
+    }
+    if isCollapsed {
+      let cur = panel.frame.origin
+      let prevOrigin = collapsedOrigin ?? cur
+      let dx = cur.x - prevOrigin.x
+      let dy = cur.y - prevOrigin.y
+      let base = savedExpandedFrame ?? computeFrame(pos: pos, size: NSSize(width: initWidth, height: initHeight))
+      var nx = base.origin.x + dx
+      var ny = base.origin.y + dy
+      nx = max(vf.minX, min(vf.maxX - base.width, nx))
+      ny = max(vf.minY, min(vf.maxY - base.height, ny))
+      isCollapsed = false
+      panel.contentView?.layer?.cornerRadius = 12
+      panel.setFrame(NSRect(x: round(nx), y: round(ny), width: base.width, height: base.height), display: true, animate: false)
+    }
+  }
+
   func handleCommand(_ cmd: String) {
     if cmd == "drag" {
       startDirectDrag()
     } else if cmd == "resize" {
-      startDirectResize()
+      if !isCollapsed { startDirectResize() }
+    } else if cmd == "collapse:1" {
+      setCollapsed(true)
+    } else if cmd == "collapse:0" {
+      setCollapsed(false)
     } else if cmd == "snap:top-center" {
       stopInteractiveLoop()
+      isCollapsed = false
+      panel.contentView?.layer?.cornerRadius = 12
       pos = "top-center"
-      let frame = computeFrame(pos: "top-center", size: panel.frame.size)
+      let sz = savedExpandedFrame?.size ?? panel.frame.size
+      let frame = computeFrame(pos: "top-center", size: sz)
       panel.setFrame(frame, display: true, animate: false)
     } else if cmd == "snap:top-right" {
       stopInteractiveLoop()
+      isCollapsed = false
+      panel.contentView?.layer?.cornerRadius = 12
       pos = "top-right"
-      let frame = computeFrame(pos: "top-right", size: panel.frame.size)
+      let sz = savedExpandedFrame?.size ?? panel.frame.size
+      let frame = computeFrame(pos: "top-right", size: sz)
       panel.setFrame(frame, display: true, animate: false)
     } else if cmd == "pin:1" {
       isPinned = true

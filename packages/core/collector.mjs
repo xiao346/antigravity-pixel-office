@@ -18,6 +18,32 @@ const UUID_FIND_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 
 const ACTIVE_WINDOW_MS = 10_000;
 const FINAL_REPLY_SETTLE_MS = 2_500;
+const RELAY_DWELL_MS = 4_000;
+const RELAY_THINKING_HOLD_MS = 7_500;
+const RELAY_HANDOFF_VISIBLE_MS = 6_000;
+
+function pickRelayRoleForActivity(activityKind = '', workState = 'working') {
+  if (workState === 'error' || workState === 'asking_boss') return 'pair_executor';
+  switch (activityKind) {
+    case 'researching': return 'researcher';
+    case 'designing': return 'designer';
+    case 'coding':
+    case 'ops': return 'dev_worker';
+    case 'testing':
+    case 'qa': return 'qa_tester';
+    case 'planning': return 'pm_monitor';
+    default: return 'pair_executor';
+  }
+}
+
+const RELAY_HANDOFF_META = {
+  pair_executor: { icon: '📋', label: '阶段收口，交经理统筹' },
+  researcher:    { icon: '🔍', label: '请资料员查证源码' },
+  designer:      { icon: '🎨', label: '请设计师打磨视觉' },
+  dev_worker:    { icon: '💻', label: '交给全栈开发落地' },
+  qa_tester:     { icon: '🚩', label: '交给测试员验收把关' },
+  pm_monitor:    { icon: '📋', label: '请进度管家更新看板' },
+};
 
 export function classifyRole(typeName = '', roleText = '', name = '') {
   const tn = String(typeName || '').toLowerCase().trim();
@@ -53,7 +79,7 @@ function cleanTaskSnippet(raw, maxLen = 18) {
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|svg|ico|bmp|psd|fig|avif)$/i;
 const DESIGN_FILE_RE = /\.(css|scss|sass|less|styl|html|svg|jsx|tsx|vue|svelte)$|(^|[\\/._-])(style|styles|theme|themes|ui|ux|design|layout|canvas|render|renderer|sprite|sprites|prop|props|furniture|mannequin|window|icon|icons|logo|palette|animation|visual)([\\/._-]|$)/i;
 const PLAN_FILE_RE = /\.(md|mdx|txt)$|(^|[\\/._-])(plan|todo|roadmap|spec|readme|changelog|prd|checklist|milestone|kanban)([\\/._-]|$)/i;
-const DESIGN_CMD_RE = /\b(generate_image|extract-sprites|build-window-moods|build-[a-z0-9_-]*mannequin|figma|canva|nano.?banana|nb3|storybook|tailwindcss)\b/i;
+const DESIGN_CMD_RE = /\b(generate_image|extract-sprites|build-window-moods|build-[a-z0-9_-]*mannequin|figma|canva|nano.?banana|nb3|storybook|tailwindcss|remotion|ffmpeg)\b/i;
 const QA_CMD_RE = /\b(test|tests|jest|vitest|pytest|mocha|cypress|playwright|verify|verification|lint|eslint|tsc|typecheck|check|audit|coverage|benchmark|e2e)\b|ego-browser/i;
 const PM_TOOL_RE = /(update_steps|update_focus|schedule|run_workflow|notion|linear|jira|gmail|calendar|gdocs|gsheets|gdrive|slack|feishu|lark|zapier|n8n)/i;
 const DEV_TOOL_RE = /(manage_task|github|gitlab|supabase|postgres|mysql|sqlite|prisma|vercel|cloudflare|stripe|docker|k8s|kubectl|aws|gcp|terraform|sql)/i;
@@ -398,6 +424,7 @@ export class OfficeCollector {
     this.tailer = new JsonlTailer();
     this.explicitAppData = options.appDataDir || null;
     this.summaryCache = new Map(); // `${filePath}|${privacy?1:0}` -> { offset, mtimeMs, core }
+    this.relayState = new Map(); // convId -> { role, sinceTs, lastToolTs, lastHandoff }
   }
 
   readSummary(filePath, nowMs, privacy) {
@@ -874,9 +901,98 @@ export class OfficeCollector {
       }
     }
 
-    // 6. Always-Staffed Resident Studio:
+    // 6. Always-Staffed Resident Studio + Smooth Single-Agent Specialist Relay:
     // Keep all 7 staff on screen (idle ones visibly slacking!), while the number of employees
     // sitting/working at workstations STRICTLY equals the real running Antigravity agent count (ZERO fake co-acting!).
+    // When running in single-agent mode (no active orchestrator dual-model / subagents / swarm workers),
+    // smoothly hand off the 1 active workstation shift to the matching specialist with anti-thrash dwell & handoff cue!
+    const hasOtherActiveRealAgent = actors.some(
+      (a) => a.id !== 'pair_executor' && (a.workState === 'working' || a.workState === 'error' || a.workState === 'asking_boss')
+    );
+    let relayTargetRole = 'pair_executor';
+    let relayHandoffEvent = null;
+
+    const existingByRole = new Map(actors.map((a) => [a.role, a]));
+    const actorIdForRelayRole = (role) => {
+      if (role === 'pair_executor') return 'pair_executor';
+      const existing = existingByRole.get(role);
+      return existing ? existing.id : `resident_${role}`;
+    };
+
+    if (mainIsActive && !mainSum.isOrchestrator && !hasOtherActiveRealAgent) {
+      const desiredRole = pickRelayRoleForActivity(mainSum.activity?.activityKind, mainSum.workState);
+      const prevState = this.relayState.get(primary.convId);
+      const isUrgentManager = mainSum.workState === 'error' || mainSum.workState === 'asking_boss';
+      const isTransientThinking = mainSum.activity?.activityKind === 'thinking';
+
+      if (!prevState) {
+        this.relayState.set(primary.convId, {
+          role: desiredRole,
+          sinceTs: now,
+          lastToolTs: isTransientThinking ? 0 : now,
+          lastHandoff: null,
+        });
+        if (this.relayState.size > 32) {
+          this.relayState.delete(this.relayState.keys().next().value);
+        }
+        relayTargetRole = desiredRole;
+      } else {
+        let nextRole = prevState.role;
+        if (!isTransientThinking) prevState.lastToolTs = now;
+
+        if (desiredRole !== prevState.role) {
+          const dwellElapsed = now - prevState.sinceTs;
+          const holdForThinking = isTransientThinking && prevState.role !== 'pair_executor' && (now - (prevState.lastToolTs || prevState.sinceTs) < RELAY_THINKING_HOLD_MS);
+          if (isUrgentManager || (!holdForThinking && dwellElapsed >= RELAY_DWELL_MS)) {
+            const fromRole = prevState.role;
+            nextRole = desiredRole;
+            const fromId = actorIdForRelayRole(fromRole);
+            const toId = actorIdForRelayRole(nextRole);
+            const meta = RELAY_HANDOFF_META[nextRole] || { icon: '📋', label: '接力处理下一步' };
+            prevState.role = nextRole;
+            prevState.sinceTs = now;
+            prevState.lastHandoff = {
+              id: `relay-${now}-${fromRole}-${nextRole}`,
+              type: 'handoff',
+              from: fromId,
+              to: toId,
+              icon: meta.icon,
+              label: meta.label,
+              ts: now,
+            };
+          }
+        }
+        relayTargetRole = nextRole;
+        if (prevState.lastHandoff && (now - prevState.lastHandoff.ts < RELAY_HANDOFF_VISIBLE_MS)) {
+          relayHandoffEvent = prevState.lastHandoff;
+        }
+      }
+    } else {
+      this.relayState.delete(primary.convId);
+    }
+
+    // If a specialist is currently holding the single-agent relay shift, let Manager relax while keeping strict 1:1 count!
+    const existingRoles = new Set(actors.map((a) => a.role));
+    const relayActive = relayTargetRole !== 'pair_executor';
+    if (relayActive) {
+      const mgr = actors.find((a) => a.id === 'pair_executor');
+      if (mgr) {
+        mgr.workState = 'idle_roam';
+        mgr.activity = { activityKind: 'sofa', icon: '🛋️', label: '暖橙沙发等汇报', targetFile: null };
+        mgr.thinking = '';
+      }
+      const existingTarget = existingByRole.get(relayTargetRole);
+      if (existingTarget && existingTarget.id !== 'pair_executor') {
+        existingTarget.workState = mainSum.workState;
+        existingTarget.activity = mainSum.activity;
+        existingTarget.thinking = mainSum.lastThinking;
+        existingTarget.badge = '接力执行中';
+        existingTarget.model = mainSum.model || existingTarget.model || 'Gemini';
+      }
+    }
+
+    const canRelayToResident = relayActive && !existingRoles.has(relayTargetRole);
+
     const residentTemplates = [
       { role: 'tech_lead',  name: '执行助手', slackAct: { activityKind: 'espresso',     icon: '☕', label: '吧台冲意式手冲', targetFile: null } },
       { role: 'researcher', name: '资料员',   slackAct: { activityKind: 'bookshelf',    icon: '📖', label: '书架捧书翻页',   targetFile: null } },
@@ -885,23 +1001,30 @@ export class OfficeCollector {
       { role: 'dev_worker', name: '全栈开发', slackAct: { activityKind: 'espresso',     icon: '☕', label: '吧台端咖啡啜饮', targetFile: null } },
       { role: 'pm_monitor', name: '进度管家', slackAct: { activityKind: 'sofa',         icon: '🧋', label: '沙发靠抱枕摸鱼', targetFile: null } },
     ];
-    const existingRoles = new Set(actors.map((a) => a.role));
     for (const tpl of residentTemplates) {
       if (existingRoles.has(tpl.role)) continue;
+      const isRelayActive = canRelayToResident && tpl.role === relayTargetRole;
       actors.push({
         id: `resident_${tpl.role}`,
         conversationId: primary.convId,
         role: tpl.role,
         name: tpl.name,
-        badge: '常驻待命',
-        model: 'Standby',
-        workState: 'idle_roam',
-        activity: tpl.slackAct,
-        thinking: '',
-        tokens: { input: 0, cacheRead: 0, output: 0 },
-        stepsCount: 0,
-        isRealAgent: false,
+        badge: isRelayActive ? '接力执行中' : '常驻待命',
+        model: isRelayActive ? (mainSum.model || 'Gemini') : 'Standby',
+        workState: isRelayActive ? mainSum.workState : 'idle_roam',
+        activity: isRelayActive ? mainSum.activity : tpl.slackAct,
+        thinking: isRelayActive ? mainSum.lastThinking : '',
+        tokens: isRelayActive ? mainSum.tokens : { input: 0, cacheRead: 0, output: 0 },
+        stepsCount: isRelayActive ? mainSum.stepsCount : 0,
+        isRealAgent: isRelayActive,
       });
+    }
+
+    if (relayHandoffEvent) {
+      const actorIds = new Set(actors.map((a) => a.id));
+      if (actorIds.has(relayHandoffEvent.from) && actorIds.has(relayHandoffEvent.to)) {
+        interactions.push(relayHandoffEvent);
+      }
     }
 
     return {
