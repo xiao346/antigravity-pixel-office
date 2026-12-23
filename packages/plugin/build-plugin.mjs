@@ -29,7 +29,7 @@ await fs.writeFile(path.join(DIST, 'plugin.json'), JSON.stringify({
   name: 'antigravity-pixel-office',
   displayName: 'Pixel Office',
   description: '2.5D Kairosoft-style pixel company visualizing Antigravity Orchestrator, Subagents, and Swarm teamwork, real slacking animations & fun Easter eggs in real time (0 extra tokens).',
-  version: '1.1.0',
+  version: '1.2.0',
   logo: 'assets/logo.png',
   suggestedPrompts: [
     'Open Pixel Office in the side pane to watch our agents work',
