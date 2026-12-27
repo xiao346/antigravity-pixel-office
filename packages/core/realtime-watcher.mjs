@@ -5,15 +5,20 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { invalidateRecentConversationsCache, swarmDirFor, transcriptPathFor } from './discovery.mjs';
+import {
+  invalidateRecentConversationsCache,
+  swarmDirFor,
+  touchConversationActivity,
+  transcriptPathFor,
+} from './discovery.mjs';
 
-const MAX_WATCHED_CONVS = 16;
+const MAX_WATCHED_CONVS = 24;
 
 export class RealtimeOfficeWatcher {
   constructor(collector) {
     this.collector = collector;
     this.rootWatchers = new Map(); // brainDirPath -> FSWatcher (pinned)
-    this.convWatchers = new Map(); // convId -> [FSWatcher, ...] (LRU capped)
+    this.convWatchers = new Map(); // convId -> { watchers: FSWatcher[], watchedDirs: Set<string>, hasSwarmDir: boolean }
     this.listeners = new Set(); // fn(rev)
     this.rev = 1;
     this.debounceTimer = null;
@@ -49,8 +54,8 @@ export class RealtimeOfficeWatcher {
       try { w.close(); } catch {}
     }
     this.rootWatchers.clear();
-    for (const list of this.convWatchers.values()) {
-      for (const w of list) {
+    for (const entry of this.convWatchers.values()) {
+      for (const w of entry.watchers) {
         try { w.close(); } catch {}
       }
     }
@@ -88,41 +93,60 @@ export class RealtimeOfficeWatcher {
 
   _watchConv(convId, dirs) {
     if (!convId) return;
-    if (this.convWatchers.has(convId)) {
+    let entry = this.convWatchers.get(convId);
+    if (entry) {
       // Refresh LRU order
-      const existing = this.convWatchers.get(convId);
       this.convWatchers.delete(convId);
-      this.convWatchers.set(convId, existing);
-      return;
+      this.convWatchers.set(convId, entry);
+      // Fast exit when both logs/ and swarm/ are already watched
+      if (entry.hasSwarmDir) return;
+    } else {
+      entry = { watchers: [], watchedDirs: new Set(), hasSwarmDir: false };
     }
 
-    const opened = [];
     for (const appData of dirs) {
-      for (const dirPath of [path.dirname(transcriptPathFor(appData, convId)), swarmDirFor(appData, convId)]) {
+      const candidates = [
+        { dirPath: path.dirname(transcriptPathFor(appData, convId)), kind: 'logs' },
+        { dirPath: swarmDirFor(appData, convId), kind: 'swarm' },
+      ];
+      for (const { dirPath, kind } of candidates) {
+        if (entry.watchedDirs.has(dirPath)) continue;
         try {
           if (!fs.existsSync(dirPath)) continue;
           const watcher = fs.watch(dirPath, { persistent: false }, (_eventType, filename) => {
-            if (!filename || /\.(jsonl|json)$/i.test(String(filename))) {
-              this.bump(filename || 'dir');
+            const name = filename ? String(filename) : '';
+            if (!name || /\.(jsonl|json)$/i.test(name)) {
+              if (kind === 'swarm') {
+                // Roster or board updated (new/killed/paused/resumed worker): refresh Swarm index immediately!
+                invalidateRecentConversationsCache();
+              } else {
+                // O(1) incremental activity timestamp bump so Swarm Coordinator stays at recent[0]!
+                touchConversationActivity(convId, Date.now());
+              }
+              this.bump(name || kind);
             }
           });
           watcher.on('error', () => {
             try { watcher.close(); } catch {}
+            entry.watchedDirs.delete(dirPath);
+            if (kind === 'swarm') entry.hasSwarmDir = false;
           });
-          opened.push(watcher);
+          entry.watchers.push(watcher);
+          entry.watchedDirs.add(dirPath);
+          if (kind === 'swarm') entry.hasSwarmDir = true;
         } catch {
           // ignore unwatched path
         }
       }
     }
 
-    if (opened.length > 0) {
-      this.convWatchers.set(convId, opened);
+    if (entry.watchers.length > 0 && !this.convWatchers.has(convId)) {
+      this.convWatchers.set(convId, entry);
       while (this.convWatchers.size > MAX_WATCHED_CONVS) {
         const oldestKey = this.convWatchers.keys().next().value;
-        const oldestWatchers = this.convWatchers.get(oldestKey) || [];
+        const oldestEntry = this.convWatchers.get(oldestKey);
         this.convWatchers.delete(oldestKey);
-        for (const w of oldestWatchers) {
+        for (const w of oldestEntry?.watchers || []) {
           try { w.close(); } catch {}
         }
       }
@@ -146,8 +170,19 @@ export class RealtimeOfficeWatcher {
   }
 
   ensureConversationWatched(convId, childIds = []) {
-    const ids = [convId, ...childIds].filter(Boolean);
-    const missing = ids.filter((id) => !this.convWatchers.has(id));
-    if (missing.length > 0) this.syncWatches(missing);
+    const dirs = this.collector.getAppDataDirs();
+    if (convId) {
+      const entry = this.convWatchers.get(convId);
+      // Always re-check primary conv if swarm/ wasn't attached yet (handles /swarm launched mid-chat!)
+      if (!entry || !entry.hasSwarmDir) {
+        this._watchConv(convId, dirs);
+      }
+    }
+    const missingChildren = childIds.filter((id) => id && !this.convWatchers.has(id));
+    if (missingChildren.length > 0) {
+      for (const cid of missingChildren) {
+        this._watchConv(cid, dirs);
+      }
+    }
   }
 }

@@ -674,7 +674,8 @@ export class PixelOfficeRenderer {
   pickSlackSpot(av, preferDefault = true) {
     const usedSpots = new Set([...this.avatars.values()].filter((o) => o !== av).map((o) => o.slackSpotId));
     if (av.role === 'designer') {
-      return SLACK_SPOTS.find((s) => s.id === 'music_corner') || SLACK_SPOTS[0];
+      const mc = SLACK_SPOTS.find((s) => s.id === 'music_corner');
+      if (mc && !usedSpots.has(mc.id)) return mc;
     }
     if (preferDefault) {
       const prefId = ROLE_PREFERRED_SLACK[av.role];
@@ -835,6 +836,26 @@ export class PixelOfficeRenderer {
         this.seenInteractions.delete(this.seenInteractions.values().next().value);
       }
       const fromAv = this.avatars.get(ev.from);
+      if (ev.to === 'all' && fromAv) {
+        this.social.say(fromAv.id, ev.label || '📢 全员同步!', {
+          duration: 3.4,
+          bg: '#ede9fe',
+          fg: '#5b21b6',
+        });
+        fromAv.jumpTimer = Math.max(fromAv.jumpTimer || 0, 0.3);
+        const teammates = [...this.avatars.values()].filter((a) => a.id !== fromAv.id && a.actor?.isRealAgent);
+        for (const toAv of teammates.slice(0, 4)) {
+          this.projectiles.push({
+            fromX: fromAv.gx, fromY: fromAv.gy,
+            toX: toAv.gx, toY: toAv.gy,
+            icon: ev.icon || '📢',
+            label: ev.label || '',
+            progress: 0,
+            duration: 1.25,
+          });
+        }
+        continue;
+      }
       const toAv = ev.to === 'all' ? null : this.avatars.get(ev.to);
       if (fromAv && toAv) {
         this.social.triggerInteraction(ev, fromAv, toAv, this.particles);
@@ -1573,8 +1594,9 @@ export class PixelOfficeRenderer {
     ctx.scale(this.cam.zoom, this.cam.zoom);
     ctx.translate(this.cam.x, this.cam.y);
 
-    const mgrAv = this.avatars.get('tech_lead');
-    const managerPlanning = Boolean(mgrAv && mgrAv.actor?.workState === 'working');
+    const managerPlanning = [...this.avatars.values()].some(
+      (a) => a.station === STATIONS.manager_whiteboard && a.actor?.workState === 'working'
+    );
     const ambientTint = drawOfficeShell(ctx, this.elapsed, mood, this.props, {
       managerPlanning,
       clockChimeTimer: this.clockChimeTimer,

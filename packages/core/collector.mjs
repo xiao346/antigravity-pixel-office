@@ -8,19 +8,31 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { discoverAppDataDirs, listRecentConversations, swarmDirFor, transcriptPathFor } from './discovery.mjs';
+import {
+  discoverAppDataDirs,
+  isSwarmMemberKilled,
+  listRecentConversations,
+  readSwarmMembersCached,
+  resolveOwnerConversationId,
+  swarmDirFor,
+  transcriptPathFor,
+} from './discovery.mjs';
 import { JsonlTailer } from './tailer.mjs';
 
 const EXECUTOR_MODEL_RE = /\b(hydrogen|flash|haiku|o4-mini|gpt-4o-mini)\b|flash[-_]/i;
 const PLANNER_MODEL_RE = /\b(neon|carbon|pro|ultra|opus)\b/i;
 const QUOTA_RE = /RESOURCE_EXHAUSTED|quota|\b429\b|exhausted your capacity|rate.?limit/i;
 const UUID_FIND_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const WAITING_BOARD_RE = /Waiting for a message|parked on the board|waiting on the board/i;
+const PASSIVE_SYSTEM_RE = /All your subagents and background tasks have been stopped/i;
 
 const ACTIVE_WINDOW_MS = 10_000;
 const FINAL_REPLY_SETTLE_MS = 2_500;
 const RELAY_DWELL_MS = 4_000;
 const RELAY_THINKING_HOLD_MS = 7_500;
 const RELAY_HANDOFF_VISIBLE_MS = 6_000;
+const SWARM_STALE_WORKING_MS = 15 * 60_000;
+const SWARM_VISUAL_ROLES = ['dev_worker', 'researcher', 'designer', 'qa_tester', 'pm_monitor', 'tech_lead'];
 
 function pickRelayRoleForActivity(activityKind = '', workState = 'working') {
   if (workState === 'error' || workState === 'asking_boss') return 'pair_executor';
@@ -45,7 +57,7 @@ const RELAY_HANDOFF_META = {
   pm_monitor:    { icon: '📋', label: '请进度管家更新看板' },
 };
 
-export function classifyRole(typeName = '', roleText = '', name = '') {
+function classifyExplicitRole(typeName = '', roleText = '', name = '') {
   const tn = String(typeName || '').toLowerCase().trim();
   // Always honor explicit Antigravity subagent typeName FIRST so roles like "Tech Lead Sprite Artist" stay designer!
   if (tn === 'image-generator') return 'designer';
@@ -53,13 +65,136 @@ export function classifyRole(typeName = '', roleText = '', name = '') {
   if (tn === 'research') return 'researcher';
 
   const hay = `${tn} ${roleText} ${name}`.toLowerCase();
-  if (/narrator|monitor|scrum/.test(hay)) return 'pm_monitor';
-  if (/image-generator|design|artist|sprite|pixel|ui|ux|visual|figma/.test(hay)) return 'designer';
-  if (/browser|qa|test|verify|playwright|ego/.test(hay)) return 'qa_tester';
-  if (/research|explore|search|audit|doc|architect|analy/.test(hay)) return 'researcher';
-  if (/executor|pair/.test(hay)) return 'tech_lead';
-  if (/coordinator|manager|lead|orchestrator/.test(hay)) return 'pair_executor';
-  return 'dev_worker';
+  if (/(?:narrator|monitor|scrum|planner|triage|schedule|progress)/.test(hay)) return 'pm_monitor';
+  if (/(?:image-generator|design|artist|sprite|pixel|ui|ux|visual|figma|orb|css|style|frontend|theme|polish|anim)/.test(hay)) return 'designer';
+  if (/(?:browser|qa|test|verif|playwright|ego|e2e|lint|check|review)/.test(hay)) return 'qa_tester';
+  if (/(?:research|explore|search|audit|doc|architect|analy|spec|investigat|study|vision)/.test(hay)) return 'researcher';
+  if (/(?:executor|pair|perf|infra|ops|build|release|core|engine|brain)/.test(hay)) return 'tech_lead';
+  if (/(?:coordinator|manager|lead|orchestrator)/.test(hay)) return 'pair_executor';
+  return null;
+}
+
+export function classifyRole(typeName = '', roleText = '', name = '') {
+  return classifyExplicitRole(typeName, roleText, name) || 'dev_worker';
+}
+
+/**
+ * Deterministically assigns distinct studio visual roles to alive Swarm workers so parallel squads
+ * occupy distinct pixel characters & desks (zero identical clones unless >6 simultaneous workers).
+ */
+function assignSwarmVisualRoles(aliveEntries) {
+  const assigned = new Map();
+  const usedRoles = new Set();
+  const sorted = [...aliveEntries].sort((a, b) => a.name.localeCompare(b.name));
+
+  // Pass 1: honor strong explicit role matches without collisions
+  for (const item of sorted) {
+    const explicit = classifyExplicitRole(item.member.role, item.name, item.name);
+    if (explicit && explicit !== 'pair_executor' && !usedRoles.has(explicit)) {
+      assigned.set(item.name, explicit);
+      usedRoles.add(explicit);
+    }
+  }
+
+  // Pass 2: spread remaining / colliding workers deterministically across unused studio roles
+  for (const item of sorted) {
+    if (assigned.has(item.name)) continue;
+    const freeRole = SWARM_VISUAL_ROLES.find((r) => !usedRoles.has(r));
+    if (freeRole) {
+      assigned.set(item.name, freeRole);
+      usedRoles.add(freeRole);
+    } else {
+      const fallback = classifyExplicitRole(item.member.role, item.name, item.name);
+      assigned.set(item.name, fallback && fallback !== 'pair_executor' ? fallback : 'dev_worker');
+    }
+  }
+  return assigned;
+}
+
+function parseBoardTimeMs(raw) {
+  if (!raw) return 0;
+  const s = String(raw).trim();
+  const normalized = /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(s) ? s.replace(/\s+/, 'T') : s;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function resolveSwarmMemberState(member, mSum, membersMtimeMs, now) {
+  const phase = String(member?.phase || '').toUpperCase();
+  const desired = String(member?.desired_state || '').toUpperCase();
+  const wakeMode = String(member?.wake_mode || '').toLowerCase();
+  const legacyState = String(member?.state || member?.status || '').toLowerCase();
+  const isStopped = phase === 'STOPPED' || desired === 'STOPPED' || legacyState === 'stopped';
+
+  if (mSum.workState === 'error' || mSum.workState === 'asking_boss') {
+    return { workState: mSum.workState, activity: mSum.activity, isStopped: false };
+  }
+  if (isStopped) {
+    return {
+      workState: 'idle_roam',
+      activity: { activityKind: 'idle', icon: '💤', label: '已休眠待命', targetFile: null },
+      isStopped: true,
+    };
+  }
+
+  // Real Antigravity Swarm members.json uses wake_mode: "working" vs "mentions" / "anything"
+  if (wakeMode) {
+    if (wakeMode === 'working') {
+      const freshestAgeMs = Math.min(mSum.ageMs, Math.max(0, now - (membersMtimeMs || 0)));
+      if (freshestAgeMs < SWARM_STALE_WORKING_MS) {
+        if (mSum.workState === 'working' && mSum.activity && mSum.activity.activityKind !== 'idle') {
+          return { workState: 'working', activity: mSum.activity, isStopped: false };
+        }
+        if (mSum.stepsCount === 0) {
+          return {
+            workState: 'working',
+            activity: { activityKind: 'working', icon: '🚀', label: '启动协作任务', targetFile: null },
+            isStopped: false,
+          };
+        }
+        if (
+          mSum.lastKnownActivity &&
+          mSum.ageMs < 120_000 &&
+          mSum.lastKnownActivity.activityKind !== 'delegating' &&
+          mSum.lastKnownActivity.activityKind !== 'messaging'
+        ) {
+          return { workState: 'working', activity: mSum.lastKnownActivity, isStopped: false };
+        }
+        return {
+          workState: 'working',
+          activity: { activityKind: 'thinking', icon: '🧠', label: '深度思考编码中', targetFile: null },
+          isStopped: false,
+        };
+      }
+      return {
+        workState: 'idle_roam',
+        activity: { activityKind: 'idle', icon: '☕', label: '茶水间摸鱼中', targetFile: null },
+        isStopped: false,
+      };
+    }
+    return {
+      workState: 'idle_roam',
+      activity: { activityKind: 'idle', icon: '☕', label: '等待看板消息中', targetFile: null },
+      isStopped: false,
+    };
+  }
+
+  // Fallback for legacy/synthetic members.json with state/status fields
+  if (legacyState === 'working' && mSum.stepsCount === 0) {
+    return {
+      workState: 'working',
+      activity: { activityKind: 'working', icon: '🚀', label: '启动协作任务', targetFile: null },
+      isStopped: false,
+    };
+  }
+  if ((legacyState === 'waiting' || legacyState === 'stopped') && mSum.ageMs > FINAL_REPLY_SETTLE_MS) {
+    return {
+      workState: 'idle_roam',
+      activity: { activityKind: 'idle', icon: '☕', label: '等待看板消息中', targetFile: null },
+      isStopped: false,
+    };
+  }
+  return { workState: mSum.workState, activity: mSum.activity, isStopped: false };
 }
 
 function cleanTaskSnippet(raw, maxLen = 18) {
@@ -327,6 +462,10 @@ function parseTranscriptCore(records, mtimeMs, privacy, fullTotals = null) {
   const isOrchestrator = hasPlanner && hasExecutor;
   const activeIsExecutor = isOrchestrator && EXECUTOR_MODEL_RE.test(model);
 
+  const lastStepContent = typeof lastStep?.content === 'string' ? lastStep.content : '';
+  const lastStepIsBoardWait = lastStep?.type === 'GENERIC' && WAITING_BOARD_RE.test(lastStepContent);
+  const lastStepIsActiveSystem = lastStep?.type === 'SYSTEM_MESSAGE' && !PASSIVE_SYSTEM_RE.test(lastStepContent);
+
   return {
     model,
     distinctModels: modelsArr,
@@ -343,6 +482,8 @@ function parseTranscriptCore(records, mtimeMs, privacy, fullTotals = null) {
     lastStepType: lastStep?.type || null,
     lastStepStatus: lastStep?.status || null,
     lastStepHasTools: Boolean(Array.isArray(lastStep?.tool_calls) && lastStep.tool_calls.length > 0),
+    lastStepIsBoardWait,
+    lastStepIsActiveSystem,
     lastActivityTs,
     hasError,
     isQuota,
@@ -366,10 +507,11 @@ function finalizeTranscriptSummary(core, nowMs) {
     !core.lastStepHasTools;
 
   const lastIsRunning =
-    (core.lastStepStatus === 'RUNNING' && ageMs < 180_000) ||
-    (core.lastStepType === 'USER_INPUT' && ageMs < 90_000) ||
-    (core.lastStepType === 'GENERIC' && ageMs < 60_000) ||
-    (core.lastStepType === 'PLANNER_RESPONSE' && core.lastStepHasTools && ageMs < 120_000);
+    (core.lastStepStatus === 'RUNNING' && ageMs < 240_000) ||
+    (core.lastStepType === 'USER_INPUT' && ageMs < 150_000) ||
+    (core.lastStepIsActiveSystem && ageMs < 150_000) ||
+    (core.lastStepType === 'GENERIC' && !core.lastStepIsBoardWait && ageMs < 150_000) ||
+    (core.lastStepType === 'PLANNER_RESPONSE' && core.lastStepHasTools && ageMs < 240_000);
 
   let activeActivitiesByKind = {};
   if (core.lastStepType === 'ERROR_MESSAGE' && ageMs < 60_000) {
@@ -379,11 +521,11 @@ function finalizeTranscriptSummary(core, nowMs) {
     workState = 'asking_boss';
     activity = { activityKind: 'asking_boss', icon: '🙋', label: '等老板拍板!', targetFile: null };
     activeActivitiesByKind = { asking_boss: activity };
-  } else if (lastIsFinalReply && ageMs >= FINAL_REPLY_SETTLE_MS) {
-    // Turn finished: release workstation promptly so 0 active agents = 0 employees sitting at desks!
+  } else if ((lastIsFinalReply || core.lastStepIsBoardWait) && ageMs >= FINAL_REPLY_SETTLE_MS) {
+    // Turn finished or parked waiting on Swarm board: release workstation promptly!
     workState = 'idle_roam';
-    activity = { activityKind: 'idle', icon: '☕', label: '茶水间摸鱼中', targetFile: null };
-  } else if (lastIsRunning || ageMs < ACTIVE_WINDOW_MS) {
+    activity = { activityKind: 'idle', icon: '☕', label: core.lastStepIsBoardWait ? '等待看板消息中' : '茶水间摸鱼中', targetFile: null };
+  } else if (lastIsRunning || (!core.lastStepIsBoardWait && ageMs < ACTIVE_WINDOW_MS)) {
     workState = 'working';
     if (core.primaryTurnActivity) {
       activity = core.primaryTurnActivity;
@@ -406,6 +548,7 @@ function finalizeTranscriptSummary(core, nowMs) {
     lastThinking: core.lastThinking,
     lastUserSummary: core.lastUserSummary,
     lastTool: core.lastTool,
+    lastKnownActivity: core.primaryTurnActivity || core.lastToolActivity || null,
     workState,
     activity,
     activeActivitiesByKind,
@@ -457,14 +600,18 @@ export class OfficeCollector {
     const now = Date.now();
     return convs.map((c) => {
       const sum = this.readSummary(c.transcriptPath, now, false);
+      const effectiveWorkState = c.swarmWorkingCount > 0 && sum.workState === 'idle_roam'
+        ? 'working'
+        : sum.workState;
       return {
         id: c.convId,
         product: c.product,
         title: sum.lastUserSummary || c.convId.slice(0, 8),
         hasSwarm: c.hasSwarm,
+        swarmWorkingCount: c.swarmWorkingCount || 0,
         isOrchestrator: sum.isOrchestrator,
         subagentCount: sum.subagentSpawns.length,
-        workState: sum.workState,
+        workState: effectiveWorkState,
         mtimeMs: c.mtimeMs,
       };
     });
@@ -483,22 +630,27 @@ export class OfficeCollector {
     const dirs = this.getAppDataDirs();
     const recent = listRecentConversations(dirs, 24);
 
-    const resolveConvById = (cid) => {
+    const resolveConvById = (cid, { promoteChild = true, includeKilled = false } = {}) => {
       if (!cid) return null;
-      const inRecent = recent.find((c) => c.convId === cid);
+      const targetId = promoteChild
+        ? resolveOwnerConversationId(dirs, cid, { includeKilled })
+        : cid;
+      const inRecent = recent.find((c) => c.convId === targetId);
       if (inRecent) return inRecent;
       for (const d of dirs) {
-        const tp = transcriptPathFor(d, cid);
+        const tp = transcriptPathFor(d, targetId);
         if (fs.existsSync(tp)) {
           let mtimeMs = now;
           try { mtimeMs = fs.statSync(tp).mtimeMs; } catch {}
           return {
-            convId: cid,
+            convId: targetId,
             appData: d,
             product: path.basename(d),
             transcriptPath: tp,
             mtimeMs,
-            hasSwarm: fs.existsSync(path.join(swarmDirFor(d, cid), 'members.json')),
+            hasSwarm: fs.existsSync(path.join(swarmDirFor(d, targetId), 'members.json')),
+            swarmAliveCount: 0,
+            swarmWorkingCount: 0,
           };
         }
       }
@@ -507,20 +659,48 @@ export class OfficeCollector {
 
     let primary = null;
     if (conversationId) {
-      primary = resolveConvById(conversationId);
+      primary = resolveConvById(conversationId, { promoteChild: true, includeKilled: false });
     } else if (preferredConvId) {
+      const prefOwnerId = resolveOwnerConversationId(dirs, preferredConvId, { includeKilled: false });
       const latest = recent[0] || null;
       const latestIsNewerThanSwitch = Boolean(
         latest &&
-        latest.convId !== preferredConvId &&
+        latest.convId !== prefOwnerId &&
         latest.mtimeMs > (preferredConvAt || 0)
       );
       if (!latestIsNewerThanSwitch) {
-        primary = resolveConvById(preferredConvId);
+        primary = resolveConvById(prefOwnerId, { promoteChild: false });
       }
     }
     if (!primary && !strictConv && recent.length > 0) {
       primary = recent[0];
+    }
+
+    // In auto-follow mode (floating widget without explicit conversationId), if the top session is
+    // already idle while a live Swarm or active chat is running right now in the background, follow the live work!
+    if (primary && !conversationId && !strictConv) {
+      const primarySumProbe = this.readSummary(primary.transcriptPath, now, privacy);
+      const primaryBusy =
+        (primary.swarmWorkingCount || 0) > 0 ||
+        primarySumProbe.workState === 'working' ||
+        primarySumProbe.workState === 'error' ||
+        primarySumProbe.workState === 'asking_boss';
+      if (!primaryBusy) {
+        const topCandidates = recent.slice(0, 6).filter((c) => c.convId !== primary.convId && now - c.mtimeMs < SWARM_STALE_WORKING_MS);
+        const liveSwarm = topCandidates.find((c) => (c.swarmWorkingCount || 0) > 0);
+        if (liveSwarm) {
+          primary = liveSwarm;
+        } else {
+          for (const cand of topCandidates) {
+            if (now - cand.mtimeMs > 5 * 60_000) continue;
+            const cSum = this.readSummary(cand.transcriptPath, now, privacy);
+            if (cSum.workState === 'working' || cSum.workState === 'error' || cSum.workState === 'asking_boss') {
+              primary = cand;
+              break;
+            }
+          }
+        }
+      }
     }
 
     const actors = [];
@@ -588,9 +768,47 @@ export class OfficeCollector {
     totalTokens.output += mainSum.tokens.output;
     headline = mainSum.lastUserSummary || `会话 ${primary.convId.slice(0, 8)}`;
 
-    // 1. Main Agent / Orchestrator Planner (Black Suit sitting at glass-room executive desk, slacks on sofa!)
+    // Pre-read Native Swarm roster (.system_generated/swarm/members.json) BEFORE subagents & coordinator state
+    // so: (a) Coordinator honors real wake_mode, (b) all Swarm member IDs are deduplicated from subagents & multiSession!
+    const sDir = swarmDirFor(primary.appData, primary.convId);
+    const membersPath = path.join(sDir, 'members.json');
+    const swarmRead = readSwarmMembersCached(membersPath);
+    const swarmRoster = swarmRead.exists ? swarmRead.roster : null;
+    const swarmMembersMtimeMs = swarmRead.mtimeMs || 0;
+    const seenConvIds = new Set([primary.convId]);
+    let coordSwarmMember = null;
+    const aliveSwarmEntries = [];
+    const swarmNameToActorId = new Map([['coordinator', 'pair_executor']]);
+
+    if (swarmRoster?.members && typeof swarmRoster.members === 'object') {
+      for (const [mName, m] of Object.entries(swarmRoster.members)) {
+        if (!m) continue;
+        const mConv = m.conversation_id ? String(m.conversation_id) : '';
+        if (mConv) seenConvIds.add(mConv);
+        if (mConv === primary.convId || m.role === 'coordinator' || mName.toLowerCase() === 'coordinator') {
+          coordSwarmMember = m;
+          swarmNameToActorId.set(mName.toLowerCase(), 'pair_executor');
+          continue;
+        }
+        if (isSwarmMemberKilled(m)) continue;
+        aliveSwarmEntries.push({ name: mName, member: m, convId: mConv });
+      }
+      if (aliveSwarmEntries.length > 0) {
+        activeModes.swarm = true;
+        if (!privacy && swarmRoster.title) {
+          headline = String(swarmRoster.title).slice(0, 48);
+        }
+      }
+    }
+
+    // 1. Main Agent / Orchestrator Planner / Swarm Coordinator
     // Strict 1:1 active worker count: in Orchestrator dual-model mode, only the currently executing model stays at its workstation!
-    const mainIsActive = mainSum.workState === 'working' || mainSum.workState === 'error' || mainSum.workState === 'asking_boss';
+    const coordResolved = coordSwarmMember && activeModes.swarm
+      ? resolveSwarmMemberState(coordSwarmMember, mainSum, swarmMembersMtimeMs, now)
+      : { workState: mainSum.workState, activity: mainSum.activity };
+    const mainEffectiveState = coordResolved.workState;
+    const mainEffectiveActivity = coordResolved.activity;
+    const mainIsActive = mainEffectiveState === 'working' || mainEffectiveState === 'error' || mainEffectiveState === 'asking_boss';
     const plannerWorking = mainIsActive && !(mainSum.isOrchestrator && mainSum.activeIsExecutor);
     const executorWorking = mainIsActive && mainSum.isOrchestrator && mainSum.activeIsExecutor;
 
@@ -599,12 +817,12 @@ export class OfficeCollector {
       conversationId: primary.convId,
       role: 'pair_executor',
       name: '研发经理',
-      badge: mainSum.isOrchestrator ? 'Orchestrator' : '主控大脑',
-      model: mainSum.model || 'Gemini',
-      workState: plannerWorking ? mainSum.workState : 'idle_roam',
+      badge: mainSum.isOrchestrator ? 'Orchestrator' : (activeModes.swarm ? 'Swarm 总指挥' : '主控大脑'),
+      model: mainSum.model || coordSwarmMember?.model || 'Gemini',
+      workState: plannerWorking ? mainEffectiveState : 'idle_roam',
       activity: plannerWorking
-        ? mainSum.activity
-        : { activityKind: 'sofa', icon: '🛋️', label: '暖橙沙发放松中', targetFile: null },
+        ? mainEffectiveActivity
+        : { activityKind: 'sofa', icon: '🛋️', label: activeModes.swarm ? '暖橙沙发等小队汇报' : '暖橙沙发放松中', targetFile: null },
       thinking: plannerWorking ? mainSum.lastThinking : '',
       tokens: mainSum.tokens,
       stepsCount: mainSum.stepsCount,
@@ -621,9 +839,9 @@ export class OfficeCollector {
         name: '执行助手',
         badge: '双模型加速',
         model: mainSum.distinctModels.find((m) => EXECUTOR_MODEL_RE.test(m)) || 'Executor',
-        workState: executorWorking ? mainSum.workState : 'idle_roam',
+        workState: executorWorking ? mainEffectiveState : 'idle_roam',
         activity: executorWorking
-          ? { ...mainSum.activity, icon: '⚡', label: `2x ${mainSum.activity.label}` }
+          ? { ...mainEffectiveActivity, icon: '⚡', label: `2x ${mainEffectiveActivity.label}` }
           : { activityKind: 'espresso', icon: '☕', label: '吧台冲意式手冲', targetFile: null },
         thinking: executorWorking ? mainSum.lastThinking : '',
         tokens: mainSum.tokens,
@@ -651,8 +869,8 @@ export class OfficeCollector {
       }
     }
 
-    // 3. Regular Subagents spawned from primary conversation (keep all active + newest idle per role, max 6)
-    const seenConvIds = new Set([primary.convId]);
+    // 3. Regular Subagents spawned from primary conversation (keep all active + newest idle per role, max 6;
+    //    when an active Swarm is running, only include currently busy regular subagents to avoid stale idle clutter)
     const subagentByConv = new Map();
     const rawSubagents = [];
     const candidateSpawns = [...mainSum.subagentSpawns];
@@ -660,7 +878,7 @@ export class OfficeCollector {
     // Also recover older subagents (>160 steps ago) if Main just woke them via send_message!
     for (const msg of mainSum.messagesSent) {
       const mId = msg.recipient && UUID_FIND_RE.test(msg.recipient) ? msg.recipient.match(UUID_FIND_RE)[0] : '';
-      if (!mId || mId === primary.convId || knownSpawnIds.has(mId)) continue;
+      if (!mId || mId === primary.convId || knownSpawnIds.has(mId) || seenConvIds.has(mId)) continue;
       if (fs.existsSync(transcriptPathFor(primary.appData, mId))) {
         knownSpawnIds.add(mId);
         candidateSpawns.push({ typeName: 'subagent', role: 'Subagent', promptSummary: msg.summary || '', model: '', ts: msg.ts, conversationId: mId });
@@ -669,18 +887,21 @@ export class OfficeCollector {
     for (const sp of candidateSpawns) {
       if (!sp.conversationId || seenConvIds.has(sp.conversationId)) continue;
       seenConvIds.add(sp.conversationId);
-      activeModes.subagents = true;
       const childPath = transcriptPathFor(primary.appData, sp.conversationId);
       const childSum = this.readSummary(childPath, now, privacy);
-      totalTokens.input += childSum.tokens.input;
-      totalTokens.cacheRead += childSum.tokens.cacheRead;
-      totalTokens.output += childSum.tokens.output;
 
       const justSpawned = childSum.stepsCount === 0 && sp.ts && (now - sp.ts < 12_000);
       const effectiveWorkState = justSpawned ? 'working' : childSum.workState;
       const effectiveActivity = justSpawned
         ? { activityKind: 'working', icon: '🚀', label: '启动子任务中', targetFile: null }
         : childSum.activity;
+      const isBusy = effectiveWorkState === 'working' || effectiveWorkState === 'error' || effectiveWorkState === 'asking_boss';
+      if (activeModes.swarm && !isBusy) continue;
+
+      activeModes.subagents = true;
+      totalTokens.input += childSum.tokens.input;
+      totalTokens.cacheRead += childSum.tokens.cacheRead;
+      totalTokens.output += childSum.tokens.output;
 
       const role = classifyRole(sp.typeName, sp.role, sp.typeName);
       const actorId = `sub_${sp.conversationId.slice(0, 8)}`;
@@ -766,129 +987,153 @@ export class OfficeCollector {
     }
 
     // 4. Native Swarm (.system_generated/swarm/members.json + board.jsonl)
-    const sDir = swarmDirFor(primary.appData, primary.convId);
-    const membersPath = path.join(sDir, 'members.json');
-    if (fs.existsSync(membersPath)) {
-      try {
-        const roster = JSON.parse(fs.readFileSync(membersPath, 'utf8'));
-        const members = roster?.members || {};
-        const nameToActorId = new Map([['coordinator', 'pair_executor']]);
+    if (aliveSwarmEntries.length > 0) {
+      const swarmRoleMap = assignSwarmVisualRoles(aliveSwarmEntries);
+      const sortedSwarm = [...aliveSwarmEntries].sort((a, b) => a.name.localeCompare(b.name));
 
-        for (const [mName, m] of Object.entries(members)) {
-          if (!m || m.killed) continue;
-          if (m.conversation_id === primary.convId || m.role === 'coordinator') {
-            nameToActorId.set(mName.toLowerCase(), 'pair_executor');
-            continue;
-          }
-          activeModes.swarm = true;
-          const mConv = m.conversation_id || '';
-          const mPath = mConv ? transcriptPathFor(primary.appData, mConv) : '';
-          const mSum = this.readSummary(mPath, now, privacy);
-          totalTokens.input += mSum.tokens.input;
-          totalTokens.cacheRead += mSum.tokens.cacheRead;
-          totalTokens.output += mSum.tokens.output;
+      for (const item of sortedSwarm) {
+        const { name: mName, member: m, convId: mConv } = item;
+        const mPath = mConv ? transcriptPathFor(primary.appData, mConv) : '';
+        const mSum = this.readSummary(mPath, now, privacy);
+        totalTokens.input += mSum.tokens.input;
+        totalTokens.cacheRead += mSum.tokens.cacheRead;
+        totalTokens.output += mSum.tokens.output;
 
-          const rosterState = String(m.state || m.status || '').toLowerCase();
-          let mWorkState = mSum.workState;
-          let mActivity = mSum.activity;
-          if (mSum.stepsCount === 0 && rosterState === 'working') {
-            mWorkState = 'working';
-            mActivity = { activityKind: 'working', icon: '🚀', label: '启动协作任务', targetFile: null };
-          } else if ((rosterState === 'waiting' || rosterState === 'stopped') && mSum.ageMs > FINAL_REPLY_SETTLE_MS) {
-            mWorkState = 'idle_roam';
-          }
+        const resolved = resolveSwarmMemberState(m, mSum, swarmMembersMtimeMs, now);
+        const role = swarmRoleMap.get(mName) || classifyRole(m.role, mName, mName);
+        const actorId = `swarm_${mName}`;
+        swarmNameToActorId.set(mName.toLowerCase(), actorId);
 
-          const role = classifyRole(m.role, mName, mName);
-          const actorId = `swarm_${mName}`;
-          nameToActorId.set(mName.toLowerCase(), actorId);
-          actors.push({
-            id: actorId,
-            conversationId: mConv,
-            role,
-            name: mName.slice(0, 14),
-            badge: m.role || 'swarm',
-            model: mSum.model || m.model || '',
-            workState: mWorkState,
-            activity: mActivity,
-            thinking: mSum.lastThinking,
-            tokens: mSum.tokens,
-            stepsCount: mSum.stepsCount,
-            isRealAgent: true,
-          });
-        }
+        const isWorking = resolved.workState === 'working' || resolved.workState === 'error' || resolved.workState === 'asking_boss';
+        actors.push({
+          id: actorId,
+          conversationId: mConv,
+          role,
+          name: mName.slice(0, 14),
+          badge: resolved.isStopped ? 'Swarm 休眠' : (isWorking ? 'Swarm 干活中' : 'Swarm 待命'),
+          model: mSum.model || m.applied_model || m.model || '',
+          workState: resolved.workState,
+          activity: resolved.activity,
+          thinking: isWorking ? mSum.lastThinking : '',
+          tokens: mSum.tokens,
+          stepsCount: mSum.stepsCount,
+          isRealAgent: true,
+        });
+      }
 
-        const boardPath = path.join(sDir, 'board.jsonl');
-        const boardRead = this.tailer.read(boardPath);
-        for (const post of boardRead.records.slice(-10)) {
-          const postTs = post.time ? Date.parse(post.time) : 0;
-          if (now - postTs > 30_000) continue;
-          const fromId = nameToActorId.get(String(post.agent || '').toLowerCase());
-          if (!fromId) continue;
-          const mentions = String(post.text || '').match(/@([a-z0-9_-]+)/gi) || [];
-          for (const rawM of mentions.slice(0, 3)) {
-            const targetKey = rawM.slice(1).toLowerCase();
-            if (targetKey === 'all') {
+      const boardPath = path.join(sDir, 'board.jsonl');
+      const boardRead = this.tailer.read(boardPath);
+      for (const post of boardRead.records.slice(-12)) {
+        const postTs = parseBoardTimeMs(post.time);
+        if (!postTs || now - postTs > 30_000 || now - postTs < -10_000) continue;
+        const fromId = swarmNameToActorId.get(String(post.agent || '').toLowerCase());
+        if (!fromId) continue;
+        const cleanBody = cleanTaskSnippet(post.text || '', 24);
+        const mentions = String(post.text || '').match(/@([a-z0-9_-]+)/gi) || [];
+        for (const rawM of mentions.slice(0, 3)) {
+          const targetKey = rawM.slice(1).toLowerCase();
+          if (targetKey === 'all') {
+            interactions.push({
+              id: `swarm-${post.seq}-all`,
+              type: 'broadcast',
+              from: fromId,
+              to: 'all',
+              icon: '📢',
+              label: privacy ? '@all 团队广播' : (cleanBody || '@all 团队同步'),
+              ts: postTs,
+            });
+          } else {
+            const toId = swarmNameToActorId.get(targetKey);
+            if (toId && toId !== fromId) {
               interactions.push({
-                id: `swarm-${post.seq}-all`,
-                type: 'broadcast',
+                id: `swarm-${post.seq}-${toId}`,
+                type: 'mention',
                 from: fromId,
-                to: 'all',
-                icon: '📢',
-                label: privacy ? '@all 团队广播' : `@all ${String(post.text || '').slice(0, 22)}`,
+                to: toId,
+                icon: '✈️',
+                label: privacy ? `@${targetKey} 协作消息` : (cleanBody || `@${targetKey} 协作同步`),
                 ts: postTs,
               });
-            } else {
-              const toId = nameToActorId.get(targetKey);
-              if (toId && toId !== fromId) {
-                interactions.push({
-                  id: `swarm-${post.seq}-${toId}`,
-                  type: 'mention',
-                  from: fromId,
-                  to: toId,
-                  icon: '✈️',
-                  label: privacy ? `@${targetKey} 协作消息` : String(post.text || '').slice(0, 26),
-                  ts: postTs,
-                });
-              }
             }
           }
         }
-      } catch {
-        // tolerate partial rewrite of members.json
       }
     }
 
-    // 5. Optional Multi-Session Floor (aggregate other actively running parallel chats onto the same floor)
+    // 5. Optional Multi-Session Floor (aggregate other actively running parallel chats & Swarms onto the same floor)
     if (multiSession) {
       activeModes.multiSession = true;
       const multiCandidates = [];
+      const usedMultiRoles = new Set(actors.map((a) => a.role));
+      const pickMultiRole = (preferred) => {
+        if (preferred && !usedMultiRoles.has(preferred)) {
+          usedMultiRoles.add(preferred);
+          return preferred;
+        }
+        const free = SWARM_VISUAL_ROLES.find((r) => !usedMultiRoles.has(r));
+        if (free) {
+          usedMultiRoles.add(free);
+          return free;
+        }
+        return preferred || 'dev_worker';
+      };
+
       for (const c of recent) {
         if (seenConvIds.has(c.convId)) continue;
         if (now - c.mtimeMs > 15 * 60_000) continue; // touched within 15 min
+
+        // Include actively working Swarm members from parallel Swarm sessions too!
+        if (c.hasSwarm && (c.swarmWorkingCount || 0) > 0) {
+          const otherSwarmDir = swarmDirFor(c.appData, c.convId);
+          const otherSwarmRead = readSwarmMembersCached(path.join(otherSwarmDir, 'members.json'));
+          if (otherSwarmRead.exists && otherSwarmRead.roster?.members) {
+            seenConvIds.add(c.convId);
+            for (const [omName, om] of Object.entries(otherSwarmRead.roster.members)) {
+              if (!om || isSwarmMemberKilled(om)) continue;
+              const omConv = om.conversation_id ? String(om.conversation_id) : '';
+              if (omConv && seenConvIds.has(omConv)) continue;
+              const omPath = omConv ? transcriptPathFor(c.appData, omConv) : '';
+              const omSum = this.readSummary(omPath, now, privacy);
+              const omRes = resolveSwarmMemberState(om, omSum, otherSwarmRead.mtimeMs, now);
+              const omBusy = omRes.workState === 'working' || omRes.workState === 'error' || omRes.workState === 'asking_boss';
+              if (!omBusy) continue;
+              if (omConv) seenConvIds.add(omConv);
+              multiCandidates.push({
+                mtimeMs: omSum.lastActivityTs || c.mtimeMs,
+                actorId: `mswarm_${c.convId.slice(0, 6)}_${omName}`,
+                convId: omConv || c.convId,
+                preferredRole: classifyRole(om.role, omName, omName),
+                name: privacy ? `并行小队 ${multiCandidates.length + 1}` : omName.slice(0, 14),
+                badge: 'Swarm 并行',
+                model: omSum.model || om.applied_model || om.model || '',
+                workState: omRes.workState,
+                activity: omRes.activity,
+                thinking: omSum.lastThinking,
+                tokens: omSum.tokens,
+                stepsCount: omSum.stepsCount,
+                isSwarm: true,
+              });
+            }
+            continue;
+          }
+        }
+
         const s = this.readSummary(c.transcriptPath, now, privacy);
         const busy = s.workState === 'working' || s.workState === 'error' || s.workState === 'asking_boss';
         if (!busy) continue;
-        multiCandidates.push({ c, s });
-      }
-      multiCandidates.sort((a, b) => b.c.mtimeMs - a.c.mtimeMs);
-      for (const { c, s } of multiCandidates) {
-        if (actors.length >= 8) break;
-        seenConvIds.add(c.convId);
-        totalTokens.input += s.tokens.input;
-        totalTokens.cacheRead += s.tokens.cacheRead;
-        totalTokens.output += s.tokens.output;
-        const role = s.activity.activityKind === 'researching'
+        const preferredRole = s.activity.activityKind === 'researching'
           ? 'researcher'
           : s.activity.activityKind === 'qa'
             ? 'qa_tester'
             : s.activity.activityKind === 'designing'
               ? 'designer'
               : 'dev_worker';
-        actors.push({
-          id: `sess_${c.convId.slice(0, 8)}`,
-          conversationId: c.convId,
-          role,
-          name: privacy ? `并行会话 ${actors.length}` : (s.lastUserSummary || c.convId.slice(0, 8)).slice(0, 12),
+        multiCandidates.push({
+          mtimeMs: c.mtimeMs,
+          actorId: `sess_${c.convId.slice(0, 8)}`,
+          convId: c.convId,
+          preferredRole,
+          name: privacy ? `并行会话 ${multiCandidates.length + 1}` : (s.lastUserSummary || c.convId.slice(0, 8)).slice(0, 12),
           badge: c.product,
           model: s.model,
           workState: s.workState,
@@ -896,6 +1141,29 @@ export class OfficeCollector {
           thinking: s.lastThinking,
           tokens: s.tokens,
           stepsCount: s.stepsCount,
+          isSwarm: false,
+        });
+      }
+      multiCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      for (const item of multiCandidates) {
+        if (actors.length >= 8) break;
+        seenConvIds.add(item.convId);
+        if (item.isSwarm) activeModes.swarm = true;
+        totalTokens.input += item.tokens.input;
+        totalTokens.cacheRead += item.tokens.cacheRead;
+        totalTokens.output += item.tokens.output;
+        actors.push({
+          id: item.actorId,
+          conversationId: item.convId,
+          role: pickMultiRole(item.preferredRole),
+          name: item.name,
+          badge: item.badge,
+          model: item.model,
+          workState: item.workState,
+          activity: item.activity,
+          thinking: item.thinking,
+          tokens: item.tokens,
+          stepsCount: item.stepsCount,
           isRealAgent: true,
         });
       }
@@ -919,11 +1187,11 @@ export class OfficeCollector {
       return existing ? existing.id : `resident_${role}`;
     };
 
-    if (mainIsActive && !mainSum.isOrchestrator && !hasOtherActiveRealAgent) {
-      const desiredRole = pickRelayRoleForActivity(mainSum.activity?.activityKind, mainSum.workState);
+    if (mainIsActive && !mainSum.isOrchestrator && !activeModes.swarm && !hasOtherActiveRealAgent) {
+      const desiredRole = pickRelayRoleForActivity(mainEffectiveActivity?.activityKind, mainEffectiveState);
       const prevState = this.relayState.get(primary.convId);
-      const isUrgentManager = mainSum.workState === 'error' || mainSum.workState === 'asking_boss';
-      const isTransientThinking = mainSum.activity?.activityKind === 'thinking';
+      const isUrgentManager = mainEffectiveState === 'error' || mainEffectiveState === 'asking_boss';
+      const isTransientThinking = mainEffectiveActivity?.activityKind === 'thinking';
 
       if (!prevState) {
         this.relayState.set(primary.convId, {

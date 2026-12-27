@@ -37,7 +37,16 @@ export const ROLE_TO_STATION = {
   designer: 'desk_design',
 };
 
-export const SPARE_STATIONS = ['desk_dev_2', 'desk_pm', 'desk_research', 'desk_qa', 'desk_dev_1', 'desk_design'];
+export const SPARE_STATIONS = [
+  'desk_dev_2',
+  'desk_pm',
+  'desk_research',
+  'desk_qa',
+  'desk_dev_1',
+  'desk_design',
+  'manager_whiteboard',
+  'manager_pair_desk',
+];
 
 // Every single role has a clear, purposeful slacking spot tied to an interactive landmark!
 // Facing is always SE (0) or SW (1) so standing avatars ALWAYS use two-feet-planted *_stand.png!
